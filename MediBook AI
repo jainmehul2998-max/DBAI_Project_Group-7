@@ -1,0 +1,1303 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { MessageSquare, Calendar, User, UserCog, X, Sparkles, LogOut, Loader2, Send, Stethoscope, ChevronRight, ChevronLeft, Mail, Settings, Save, AlertCircle, FileText, ClipboardList, CheckCircle, Clock, Edit3, Filter, Activity, Home, Plus, Info, LayoutDashboard, History, CreditCard, DollarSign, Lock, List, BarChart3, ArrowRight } from 'lucide-react';
+
+// --- CONSTANTS & MOCK DATA ---
+
+// YOUR EMAILJS CONFIGURATION (Hardcoded)
+// const DEFAULT_EMAIL_CONFIG = {
+//   serviceId: 'service_beqzo8r',
+//   templateId: 'template_x96s26o',
+//   publicKey: '35PnPoW28AkmaiXOD'
+// };
+
+const INITIAL_DOCTORS = [
+  // General Medicine - Complementary Slot 1 (Morning)
+  { id: 1, name: "Dr. Rajesh Kumar", email: "jainmehul2998@gmail.com", specialty: "General Medicine", fee: 500, slots: ["09:00", "10:00", "11:00", "12:00"] },
+  // General Medicine - Complementary Slot 2 (Afternoon)
+  { id: 2, name: "Dr. Anita Desai", email: "jainmehul2998@gmail.com", specialty: "General Medicine", fee: 500, slots: ["13:00", "14:00", "15:00", "16:00"] },
+  // Paediatrician - 9 AM to 1 PM
+  { id: 3, name: "Dr. Vikram Singh", email: "jainmehul2998@gmail.com", specialty: "Paediatrician", fee: 600, slots: ["09:00", "10:00", "11:00", "12:00"] },
+  // Gynaecologist - 2 PM to 5 PM
+  { id: 4, name: "Dr. Priya Sharma", email: "aparnachandgothia@gmail.com", specialty: "Gynaecologist", fee: 700, slots: ["14:00", "15:00", "16:00"] }
+];
+
+const generateId = () => Math.floor(1000 + Math.random() * 9000).toString();
+
+// --- HELPER: LOCAL DATE FORMATTER (Fixes Timezone Issues) ---
+const formatDateLocal = (date) => {
+  if (!date) return '';
+  const d = new Date(date);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+// --- EMAIL SERVICE HELPER ---
+const sendEmailHandler = async (config, to, subject, data) => {
+  if (config.serviceId && config.templateId && config.publicKey && window.emailjs) {
+    try {
+      window.emailjs.init(config.publicKey);
+      
+      // 1. Prepare Patient Email Params
+      const patientParams = {
+        to_email: to,
+        recipient_name: data.patientName || 'Patient', // Dynamic Greeting
+        subject: subject,
+        patient_name: data.patientName || 'Patient',
+        doctor_name: data.doctorName || 'Doctor',
+        time: data.time || 'Pending',
+        date: data.date || 'Pending',
+        booking_id: data.id || 'N/A',
+        message: data.message || subject,
+        status: data.status || 'Updated'
+      };
+
+      // 2. Send to Patient
+      await window.emailjs.send(config.serviceId, config.templateId, patientParams);
+      console.log(`%c[EmailJS] Sent Patient Email to ${to}`, "color: #10b981; font-weight: bold;");
+
+      // 3. Send Separate Notification to Doctor (if email exists)
+      if (data.doctorEmail) {
+        const doctorParams = {
+          ...patientParams, 
+          to_email: data.doctorEmail, // Send to Doctor
+          recipient_name: data.doctorName || 'Doctor', // Greet the Doctor
+          subject: `[Doctor Alert] ${subject} - ${data.patientName}`,
+          message: `System Notification: The appointment for ${data.patientName} (ID: ${data.id}) has been updated to status: ${data.status}.`
+        };
+        
+        await window.emailjs.send(config.serviceId, config.templateId, doctorParams);
+        console.log(`%c[EmailJS] Sent Doctor Alert to ${data.doctorEmail}`, "color: #3b82f6; font-weight: bold;");
+      }
+
+      return { success: true, mode: 'REAL' };
+    } catch (error) {
+      console.error("[EmailJS] Failed:", error);
+      return { success: false, mode: 'REAL', error };
+    }
+  } else {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    console.log(`%c[Mock Email] Sent to Patient: ${to} | Subject: ${subject}`, "color: #f59e0b; font-weight: bold;");
+    if (data.doctorEmail) {
+       console.log(`%c[Mock Email] Sent to Doctor: ${data.doctorEmail} | Subject: [Alert] ${subject}`, "color: #3b82f6; font-weight: bold;");
+    }
+    return { success: true, mode: 'MOCK' };
+  }
+};
+
+// --- GEMINI API HELPER ---
+const callGeminiChat = async (history, systemInstruction) => {
+  const apiKey = ""; // Injected by runtime environment
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+  
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: history,
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        generationConfig: { maxOutputTokens: 800, temperature: 0.7 }
+      })
+    });
+    if (!response.ok) throw new Error('API Error');
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || "I'm having trouble connecting right now.";
+  } catch (error) {
+    console.error("Gemini API Error:", error);
+    return "Sorry, I am offline right now.";
+  }
+};
+
+// --- COMPONENTS ---
+
+// 1. SETTINGS MODAL
+const SettingsModal = ({ config, onSave, onClose }) => {
+  const [localConfig, setLocalConfig] = useState(config);
+
+  const handleChange = (e) => {
+    setLocalConfig({ ...localConfig, [e.target.name]: e.target.value });
+  };
+
+  return (
+    <div className="absolute inset-0 bg-black/60 flex items-center justify-center z-50 p-4 animate-in fade-in backdrop-blur-sm">
+      <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-100">
+        <div className="bg-slate-900 text-white p-5 flex justify-between items-center">
+          <h3 className="font-bold flex items-center gap-2"><Settings size={18} /> App Configuration</h3>
+          <button onClick={onClose} className="hover:text-slate-300"><X size={20}/></button>
+        </div>
+        <div className="p-6 space-y-5">
+          <div className="bg-blue-50 text-blue-800 p-4 rounded-xl text-sm flex gap-3 border border-blue-100">
+            <AlertCircle size={20} className="shrink-0 mt-0.5 text-blue-600" />
+            <p>To send <b>real emails</b>, sign up for a free account at EmailJS.com and paste your keys below. Otherwise, the app runs in <b>Simulation Mode</b>.</p>
+          </div>
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Service ID</label>
+              <input name="serviceId" value={localConfig.serviceId} onChange={handleChange} placeholder="e.g., service_xyz123" className="w-full border border-slate-200 rounded-lg p-2.5 text-sm focus:ring-2 focus:ring-blue-500 outline-none transition" />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Template ID</label>
+              <input name="templateId" value={localConfig.templateId} onChange={handleChange} placeholder="e.g., template_abc456" className="w-full border border-slate-200 rounded-lg p-2.5 text-sm focus:ring-2 focus:ring-blue-500 outline-none transition" />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Public Key</label>
+              <input name="publicKey" value={localConfig.publicKey} onChange={handleChange} placeholder="e.g., user_789xyz" className="w-full border border-slate-200 rounded-lg p-2.5 text-sm focus:ring-2 focus:ring-blue-500 outline-none transition" />
+            </div>
+          </div>
+          <button onClick={() => onSave(localConfig)} className="w-full bg-slate-900 text-white py-3 rounded-xl font-medium hover:bg-slate-800 transition flex justify-center items-center gap-2 shadow-lg shadow-slate-200">
+            <Save size={18} /> Save Configuration
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// 2. PAYMENT MODAL
+const PaymentModal = ({ bookingData, onConfirm, onCancel }) => {
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [cardDetails, setCardDetails] = useState({ number: '', expiry: '', cvv: '', name: '' });
+  const doctor = INITIAL_DOCTORS.find(d => d.id === bookingData.doctorId);
+
+  const handlePay = async (e) => {
+    e.preventDefault();
+    setIsProcessing(true);
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    setIsProcessing(false);
+    onConfirm();
+  };
+
+  return (
+    <div className="absolute inset-0 bg-black/60 flex items-center justify-center z-50 p-4 animate-in fade-in backdrop-blur-sm">
+      <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200">
+        <div className="bg-slate-900 text-white p-6 flex justify-between items-center">
+          <div>
+            <h3 className="font-bold text-lg flex items-center gap-2"><Lock size={18} className="text-green-400"/> Secure Payment</h3>
+            <p className="text-slate-400 text-xs mt-1">Encrypted Transaction</p>
+          </div>
+          <button onClick={onCancel} className="hover:text-slate-300"><X size={20}/></button>
+        </div>
+        <div className="p-6 bg-slate-50 border-b border-slate-100">
+          <div className="flex justify-between items-center mb-2">
+            <span className="text-slate-500 font-medium">Consultation Fee</span>
+            <span className="text-xl font-bold text-slate-800">₹{doctor?.fee || 500}</span>
+          </div>
+          <div className="text-xs text-slate-400 flex items-center gap-1">
+            <Info size={12}/> You are booking with {doctor?.name}
+          </div>
+        </div>
+        <form onSubmit={handlePay} className="p-6 space-y-4 bg-white">
+          <div className="space-y-1">
+            <label className="text-xs font-bold text-slate-500 uppercase">Cardholder Name</label>
+            <input required type="text" placeholder="John Doe" className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none transition" value={cardDetails.name} onChange={e => setCardDetails({...cardDetails, name: e.target.value})} />
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs font-bold text-slate-500 uppercase">Card Number</label>
+            <div className="relative">
+              <input required type="text" placeholder="0000 0000 0000 0000" maxLength="19" className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none transition pl-10 font-mono" value={cardDetails.number} onChange={e => setCardDetails({...cardDetails, number: e.target.value})} />
+              <CreditCard className="absolute left-3 top-3.5 text-slate-400" size={18}/>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-1">
+              <label className="text-xs font-bold text-slate-500 uppercase">Expiry</label>
+              <input required type="text" placeholder="MM/YY" maxLength="5" className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none transition text-center" value={cardDetails.expiry} onChange={e => setCardDetails({...cardDetails, expiry: e.target.value})} />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-bold text-slate-500 uppercase">CVV</label>
+              <input required type="password" placeholder="123" maxLength="3" className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none transition text-center" value={cardDetails.cvv} onChange={e => setCardDetails({...cardDetails, cvv: e.target.value})} />
+            </div>
+          </div>
+          <button disabled={isProcessing} type="submit" className="w-full bg-blue-600 text-white py-4 rounded-xl font-bold hover:bg-blue-700 transition flex justify-center items-center gap-2 shadow-lg shadow-blue-200 disabled:opacity-70 disabled:cursor-not-allowed mt-4">
+            {isProcessing ? <Loader2 className="animate-spin" size={20}/> : `Pay ₹${doctor?.fee || 500} & Confirm`}
+          </button>
+          <p className="text-center text-xs text-slate-400 flex items-center justify-center gap-1">
+            <Lock size={10}/> 256-bit SSL Encrypted
+          </p>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+// 3. DOCTOR PORTAL
+const DoctorPortal = ({ onLogout, emailConfig }) => {
+  const [appointments, setAppointments] = useState([]);
+  const [selectedDocId, setSelectedDocId] = useState(1);
+  const [viewMode, setViewMode] = useState('calendar'); // Default to calendar
+  const [filterStatus, setFilterStatus] = useState('All'); 
+  
+  // Calendar State
+  const [currentDate, setCurrentDate] = useState(new Date());
+  const [selectedDate, setSelectedDate] = useState(new Date());
+
+  // Modals & Actions
+  const [generatingFor, setGeneratingFor] = useState(null);
+  const [generatedContent, setGeneratedContent] = useState(null);
+  const [showNoteModal, setShowNoteModal] = useState(false);
+  const [showRescheduleModal, setShowRescheduleModal] = useState(false);
+  const [noteInput, setNoteInput] = useState('');
+  const [activeApp, setActiveApp] = useState(null); 
+  const [rescheduleData, setRescheduleData] = useState({ date: '', time: '' });
+  const [isScribing, setIsScribing] = useState(false);
+  
+  useEffect(() => {
+    const loadApps = () => {
+      try { setAppointments(JSON.parse(localStorage.getItem('appointments') || '[]')); } catch (e) { setAppointments([]); }
+    };
+    loadApps();
+    window.addEventListener('storage', loadApps);
+    return () => window.removeEventListener('storage', loadApps);
+  }, []);
+
+  const activeDoctor = INITIAL_DOCTORS.find(d => d.id === selectedDocId);
+
+  // OPTIMIZATION: Memoize appointments by date for O(1) calendar lookup
+  const appointmentsByDate = useMemo(() => {
+    const map = {};
+    appointments.forEach(app => {
+      if (app.doctorId === selectedDocId && app.status !== 'Cancelled') {
+        if (!map[app.date]) map[app.date] = [];
+        map[app.date].push(app);
+      }
+    });
+    return map;
+  }, [appointments, selectedDocId]);
+
+  const filteredAppointments = appointments.filter(app => {
+    const matchesDoc = app.doctorId === selectedDocId;
+    
+    // In Calendar mode, force filter by selected date
+    if (viewMode === 'calendar') {
+        const appDateStr = app.date;
+        const selectedDateStr = formatDateLocal(selectedDate); // FIX: Use Local Date Helper
+        return matchesDoc && appDateStr === selectedDateStr && app.status !== 'Cancelled';
+    }
+
+    if (filterStatus === 'All') return matchesDoc;
+    if (filterStatus === 'Active') return matchesDoc && (app.status === 'Confirmed' || app.status === 'Rescheduled');
+    return matchesDoc && app.status === filterStatus;
+  });
+
+  const stats = {
+    total: appointments.filter(a => a.doctorId === selectedDocId).length,
+    active: appointments.filter(a => a.doctorId === selectedDocId && (a.status === 'Confirmed' || a.status === 'Rescheduled')).length,
+    completed: appointments.filter(a => a.doctorId === selectedDocId && a.status === 'Completed').length
+  };
+
+  // --- CALENDAR HELPERS ---
+  const getCalendarDays = () => {
+    const year = currentDate.getFullYear();
+    const month = currentDate.getMonth();
+    const firstDay = new Date(year, month, 1).getDay(); // 0 = Sunday
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    
+    const days = [];
+    for (let i = 0; i < firstDay; i++) days.push(null);
+    for (let i = 1; i <= daysInMonth; i++) days.push(new Date(year, month, i));
+    return days;
+  };
+
+  const changeMonth = (offset) => {
+    setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + offset, 1));
+  };
+
+  // --- ACTIONS ---
+  const updateStatus = async (appId, newStatus) => {
+    const updated = appointments.map(app => app.id === appId ? { ...app, status: newStatus } : app);
+    setAppointments(updated);
+    localStorage.setItem('appointments', JSON.stringify(updated));
+    window.dispatchEvent(new Event('storage'));
+
+    if (newStatus === 'Cancelled') {
+      const app = appointments.find(a => a.id === appId);
+      const doc = INITIAL_DOCTORS.find(d => d.id === app.doctorId); // Get Doctor Info
+      await sendEmailHandler(emailConfig, app.email || 'unknown', 'Appointment Cancelled', { 
+        ...app, 
+        doctorEmail: doc?.email, // Notify Doctor
+        message: 'Your appointment has been cancelled by the doctor.' 
+      });
+      alert(`Cancellation processed. Notification sent.`);
+    }
+  };
+
+  const handleRescheduleSubmit = async () => {
+    if (!activeApp || !rescheduleData.date || !rescheduleData.time) return;
+    const updated = appointments.map(app => app.id === activeApp.id ? { 
+      ...app, 
+      date: rescheduleData.date, 
+      time: rescheduleData.time, 
+      status: 'Rescheduled' 
+    } : app);
+    setAppointments(updated);
+    localStorage.setItem('appointments', JSON.stringify(updated));
+    window.dispatchEvent(new Event('storage'));
+    
+    const doc = INITIAL_DOCTORS.find(d => d.id === activeApp.doctorId); // Get Doctor Info
+    await sendEmailHandler(emailConfig, activeApp.email || 'unknown', 'Appointment Rescheduled', { 
+      ...activeApp, 
+      date: rescheduleData.date, 
+      time: rescheduleData.time,
+      doctorEmail: doc?.email, // Notify Doctor
+      message: `Your appointment has been rescheduled by Dr. ${activeApp.doctorName}.` 
+    });
+    setShowRescheduleModal(false);
+    setActiveApp(null);
+  };
+
+  const handleGenerateEmail = async (app) => {
+    setGeneratingFor(app.id);
+    const prompt = `Write a polite reminder email for patient ${app.patientName} for their appointment with ${app.doctorName} on ${app.date} at ${app.time}. Keep it brief.`;
+    const result = await callGeminiChat([{ role: 'user', parts: [{ text: prompt }] }], "You are a helpful assistant.");
+    setGeneratedContent(result);
+    setGeneratingFor(null);
+  };
+
+  const openNoteModal = (app) => {
+    setNoteInput(app.clinicalNotes || '');
+    setActiveApp(app);
+    setShowNoteModal(true);
+  };
+
+  const openRescheduleModal = (app) => {
+    setRescheduleData({ date: app.date || '', time: app.time || '' });
+    setActiveApp(app);
+    setShowRescheduleModal(true);
+  };
+
+  const handleConvertSOAP = async () => {
+    if (!noteInput.trim()) return;
+    setIsScribing(true);
+    const prompt = `Convert the following rough clinical notes into a structured SOAP (Subjective, Objective, Assessment, Plan) format. Use professional medical terminology.\n\nRough Notes: "${noteInput}"`;
+    
+    const result = await callGeminiChat([{ role: 'user', parts: [{ text: prompt }] }], "You are an expert medical scribe.");
+    
+    if (result.startsWith("Sorry, I am") || result.startsWith("I'm having trouble")) {
+        alert("AI Service Unavailable: " + result + "\nPlease try again later or check your connection.");
+    } else {
+        setNoteInput(result);
+    }
+    
+    setIsScribing(false);
+  };
+
+  const saveNotes = () => {
+    const updated = appointments.map(app => app.id === activeApp.id ? { ...app, clinicalNotes: noteInput } : app);
+    setAppointments(updated);
+    localStorage.setItem('appointments', JSON.stringify(updated));
+    setShowNoteModal(false);
+    setActiveApp(null);
+  };
+
+  return (
+    <div className="flex flex-col h-screen bg-slate-50 relative font-sans">
+      
+      {/* --- MODALS --- */}
+      {(generatedContent || showNoteModal) && (
+        <div className="absolute inset-0 bg-black/60 flex items-center justify-center z-50 p-4 animate-in fade-in duration-200 backdrop-blur-sm">
+          <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="bg-teal-700 text-white p-4 flex justify-between items-center shrink-0">
+              <h3 className="font-bold flex items-center gap-2">
+                {showNoteModal ? <FileText size={18}/> : <Sparkles size={18}/>} 
+                {showNoteModal ? 'Clinical Notes' : 'AI Draft'}
+              </h3>
+              <button onClick={() => { setGeneratedContent(null); setShowNoteModal(false); }}><X size={20}/></button>
+            </div>
+            <div className="p-0 flex-1 flex flex-col min-h-0">
+              {showNoteModal ? (
+                <div className="flex flex-col h-full">
+                  <div className="p-4 bg-teal-50 border-b border-teal-100 flex justify-between items-center">
+                    <span className="text-xs font-semibold text-teal-800 uppercase tracking-wide">Doctor's Workspace</span>
+                    <button onClick={handleConvertSOAP} disabled={isScribing} className="flex items-center gap-2 bg-teal-600 text-white px-3 py-1.5 rounded-md text-sm font-medium hover:bg-teal-700 transition disabled:opacity-50">
+                      {isScribing ? <Loader2 className="animate-spin w-4 h-4"/> : <Sparkles className="w-4 h-4 text-yellow-300"/>} Convert to SOAP
+                    </button>
+                  </div>
+                  <textarea className="flex-1 w-full p-6 text-sm resize-none focus:outline-none font-mono leading-relaxed" placeholder="Type rough notes here..." value={noteInput} onChange={(e) => setNoteInput(e.target.value)} />
+                  <div className="p-4 border-t bg-slate-50 flex justify-end">
+                    <button onClick={saveNotes} className="bg-slate-800 text-white px-6 py-2 rounded-lg font-medium hover:bg-slate-700">Save Notes</button>
+                  </div>
+                </div>
+              ) : (
+                <textarea className="w-full h-96 p-6 text-sm resize-none focus:outline-none" readOnly value={generatedContent} />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {showRescheduleModal && (
+        <div className="absolute inset-0 bg-black/60 flex items-center justify-center z-50 p-4 animate-in fade-in duration-200 backdrop-blur-sm">
+          <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full overflow-hidden">
+            <div className="bg-teal-700 text-white p-4 flex justify-between items-center">
+              <h3 className="font-bold flex items-center gap-2"><Edit3 size={18}/> Reschedule</h3>
+              <button onClick={() => setShowRescheduleModal(false)}><X size={20}/></button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 uppercase mb-1">New Date</label>
+                <input type="date" value={rescheduleData.date} onChange={(e) => setRescheduleData({...rescheduleData, date: e.target.value})} className="w-full border rounded-lg p-2 text-sm focus:ring-2 focus:ring-teal-500 outline-none" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 uppercase mb-1">New Time</label>
+                <select value={rescheduleData.time} onChange={(e) => setRescheduleData({...rescheduleData, time: e.target.value})} className="w-full border rounded-lg p-2 text-sm focus:ring-2 focus:ring-teal-500 outline-none">
+                  <option value="">Select Time</option>
+                  {activeDoctor?.slots.map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </div>
+              <button onClick={handleRescheduleSubmit} className="w-full bg-teal-600 text-white py-2 rounded-lg font-medium hover:bg-teal-700 transition">Confirm Reschedule</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- MAIN UI --- */}
+      <header className="bg-teal-700 text-white p-4 flex justify-between items-center shadow-lg z-20">
+        <div className="flex items-center gap-2">
+          <Stethoscope className="w-6 h-6" />
+          <h1 className="text-xl font-bold">MediBook MD</h1>
+        </div>
+        <button onClick={onLogout} className="flex items-center gap-2 text-teal-100 hover:text-white transition text-sm font-medium">
+          <LogOut size={16} /> Logout
+        </button>
+      </header>
+
+      {/* Stats Bar */}
+      <div className="bg-white border-b px-6 py-4 grid grid-cols-1 md:grid-cols-4 gap-4 items-center shadow-sm">
+        <div className="md:col-span-1">
+          <label className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1 block">Active Doctor</label>
+          <select value={selectedDocId} onChange={(e) => setSelectedDocId(Number(e.target.value))} className="w-full p-2 border border-slate-200 rounded-lg text-sm font-semibold text-slate-700 focus:ring-2 focus:ring-teal-500 outline-none bg-slate-50">
+            {INITIAL_DOCTORS.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+        </div>
+        <div className="md:col-span-3 flex gap-4 justify-end">
+          <div className="flex items-center gap-3 bg-blue-50 px-4 py-2 rounded-xl border border-blue-100">
+            <div className="bg-blue-100 p-2 rounded-lg text-blue-600"><Calendar size={18}/></div>
+            <div>
+              <p className="text-xs text-blue-600 font-bold uppercase">Total</p>
+              <p className="text-lg font-bold text-slate-700 leading-none">{stats.total}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 bg-green-50 px-4 py-2 rounded-xl border border-green-100">
+            <div className="bg-green-100 p-2 rounded-lg text-green-600"><Activity size={18}/></div>
+            <div>
+              <p className="text-xs text-green-600 font-bold uppercase">Active</p>
+              <p className="text-lg font-bold text-slate-700 leading-none">{stats.active}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 bg-purple-50 px-4 py-2 rounded-xl border border-purple-100">
+            <div className="bg-purple-100 p-2 rounded-lg text-purple-600"><CheckCircle size={18}/></div>
+            <div>
+              <p className="text-xs text-purple-600 font-bold uppercase">Done</p>
+              <p className="text-lg font-bold text-slate-700 leading-none">{stats.completed}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Filter & Toggle Bar */}
+      <div className="px-6 pt-6 pb-2 flex justify-between items-end border-b border-slate-200">
+        <div className="flex gap-2">
+          <button onClick={() => setViewMode('list')} className={`pb-2 px-4 text-sm font-medium transition flex items-center gap-2 ${viewMode === 'list' ? 'text-teal-700 border-b-2 border-teal-600' : 'text-slate-500 hover:text-slate-700'}`}>
+            <List size={16}/> List View
+          </button>
+          <button onClick={() => setViewMode('calendar')} className={`pb-2 px-4 text-sm font-medium transition flex items-center gap-2 ${viewMode === 'calendar' ? 'text-teal-700 border-b-2 border-teal-600' : 'text-slate-500 hover:text-slate-700'}`}>
+            <Calendar size={16}/> Calendar View
+          </button>
+        </div>
+        
+        {viewMode === 'list' && (
+          <div className="flex gap-2">
+            {['All', 'Active', 'Completed', 'Cancelled'].map(status => (
+              <button key={status} onClick={() => setFilterStatus(status)} className={`px-3 py-1 rounded-lg text-xs font-bold transition ${filterStatus === status ? 'bg-teal-100 text-teal-700' : 'text-slate-500 hover:bg-slate-100'}`}>
+                {status}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Content Area */}
+      <div className="flex-1 overflow-auto p-6 bg-slate-50">
+        <div className="max-w-6xl mx-auto space-y-6">
+          
+          {/* CALENDAR VIEW UI */}
+          {viewMode === 'calendar' && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              {/* LEFT: CALENDAR GRID */}
+              <div className="lg:col-span-2 bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden animate-in fade-in duration-300">
+                <div className="p-4 flex justify-between items-center bg-slate-50 border-b border-slate-200">
+                  <h2 className="text-lg font-bold text-slate-700">{currentDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}</h2>
+                  <div className="flex gap-2">
+                    <button onClick={() => changeMonth(-1)} className="p-2 hover:bg-slate-200 rounded-lg transition"><ChevronLeft size={20}/></button>
+                    <button onClick={() => changeMonth(1)} className="p-2 hover:bg-slate-200 rounded-lg transition"><ChevronRight size={20}/></button>
+                  </div>
+                </div>
+                <div className="p-4">
+                  <div className="grid grid-cols-7 mb-2">
+                    {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(day => (
+                      <div key={day} className="text-center text-xs font-bold text-slate-400 uppercase tracking-wider">{day}</div>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-7 gap-2">
+                    {getCalendarDays().map((date, idx) => {
+                      if (!date) return <div key={idx} className="h-20 bg-slate-50/50 rounded-lg"></div>;
+                      
+                      const dateStr = formatDateLocal(date); // FIX: Use Local Formatter
+                      const dayApps = appointmentsByDate[dateStr] || [];
+                      const isSelected = date.toDateString() === selectedDate.toDateString();
+                      const isToday = date.toDateString() === new Date().toDateString();
+                      const capacity = Math.min(dayApps.length, activeDoctor?.slots.length || 4);
+                      const maxCapacity = activeDoctor?.slots.length || 4;
+                      const fillPercent = (capacity / maxCapacity) * 100;
+
+                      return (
+                        <button 
+                          key={idx} 
+                          onClick={() => setSelectedDate(date)}
+                          className={`h-20 rounded-lg border p-2 flex flex-col items-start justify-between transition relative ${
+                            isSelected ? 'border-teal-500 ring-2 ring-teal-500 bg-teal-50' : 
+                            'border-slate-100 hover:border-teal-300 hover:bg-slate-50 bg-white'
+                          }`}
+                        >
+                          <span className={`text-sm font-bold ${isToday ? 'bg-blue-600 text-white px-1.5 py-0.5 rounded-md' : 'text-slate-700'}`}>
+                            {date.getDate()}
+                          </span>
+                          
+                          <div className="w-full mt-2">
+                             {dayApps.length > 0 ? (
+                               <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
+                                 <div 
+                                   className={`h-full rounded-full ${fillPercent >= 100 ? 'bg-red-500' : fillPercent > 50 ? 'bg-orange-400' : 'bg-green-500'}`} 
+                                   style={{ width: `${fillPercent}%` }}
+                                 />
+                               </div>
+                             ) : (
+                               <span className="text-[9px] text-slate-300 font-medium">Available</span>
+                             )}
+                             {dayApps.length > 0 && <div className="text-[9px] text-slate-500 text-right mt-1 font-medium">{dayApps.length}/{maxCapacity} Booked</div>}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* RIGHT: REAL-TIME SCHEDULE TIMELINE */}
+              <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden flex flex-col h-full">
+                <div className="p-4 bg-slate-50 border-b border-slate-200">
+                   <h3 className="font-bold text-slate-700 flex items-center gap-2">
+                     <Clock size={18}/> Schedule for {selectedDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                   </h3>
+                </div>
+                <div className="p-4 overflow-y-auto flex-1 space-y-3">
+                   {activeDoctor?.slots.map((slot) => {
+                      const dateStr = formatDateLocal(selectedDate); // FIX: Use Local Formatter
+                      // Find booking for this specific slot
+                      const booking = (appointmentsByDate[dateStr] || []).find(a => a.time === slot);
+                      
+                      if (booking) {
+                        return (
+                          <div key={slot} className="flex gap-3 p-3 rounded-lg bg-teal-50 border border-teal-100 relative group">
+                             <div className="w-14 text-sm font-bold text-teal-800 pt-1">{slot}</div>
+                             <div className="flex-1">
+                               <p className="font-bold text-slate-800 text-sm">{booking.patientName}</p>
+                               <p className="text-xs text-slate-500 truncate">{booking.email || 'No Email'}</p>
+                               <div className="mt-1 flex gap-1">
+                                  <span className={`text-[9px] px-1.5 rounded border uppercase font-bold ${
+                                    booking.status === 'Completed' ? 'bg-purple-100 text-purple-700 border-purple-200' : 'bg-green-100 text-green-700 border-green-200'
+                                  }`}>{booking.status}</span>
+                               </div>
+                             </div>
+                             {/* Quick Action for Timeline */}
+                             <button onClick={() => openNoteModal(booking)} className="absolute top-2 right-2 p-1.5 text-teal-600 hover:bg-teal-100 rounded-md opacity-0 group-hover:opacity-100 transition">
+                                <FileText size={14}/>
+                             </button>
+                          </div>
+                        );
+                      } else {
+                        return (
+                          <div key={slot} className="flex gap-3 p-3 rounded-lg border border-dashed border-slate-200 hover:bg-slate-50 transition items-center">
+                             <div className="w-14 text-sm font-bold text-slate-400">{slot}</div>
+                             <div className="flex-1 text-xs text-slate-400 font-medium">Available Slot</div>
+                             <div className="w-2 h-2 rounded-full bg-green-400"></div>
+                          </div>
+                        );
+                      }
+                   })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* APPOINTMENT LIST (Details View) */}
+          {viewMode === 'calendar' && (
+             <div className="border-t border-slate-200 pt-6">
+                <h3 className="font-bold text-slate-600 text-sm uppercase mb-4 tracking-wide">Booking Details for Selected Date</h3>
+             </div>
+          )}
+
+          <div className="space-y-4">
+            {!filteredAppointments.length ? (
+              <div className="text-center py-12 bg-white rounded-xl border border-dashed border-slate-200">
+                <div className="inline-flex bg-slate-50 p-4 rounded-full mb-3"><Calendar size={32} className="text-slate-300"/></div>
+                <h3 className="text-slate-500 font-medium">No appointments found.</h3>
+                <p className="text-slate-400 text-sm">Select a different date or filter.</p>
+              </div>
+            ) : (
+              filteredAppointments.map(app => (
+                <div key={app.id} className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 hover:shadow-md transition flex flex-col md:flex-row gap-6 items-start md:items-center animate-in slide-in-from-bottom-2 duration-300">
+                  
+                  <div className="flex flex-col items-center justify-center bg-slate-50 p-3 rounded-lg border border-slate-100 min-w-[100px]">
+                    <span className="text-xs font-bold text-slate-400 uppercase">{app.time}</span>
+                    <span className="text-lg font-bold text-slate-700">{app.date ? new Date(app.date).getDate() : '--'}</span>
+                    <span className="text-xs font-medium text-slate-500 uppercase">{app.date ? new Date(app.date).toLocaleDateString('en-US', {month: 'short'}) : 'TBD'}</span>
+                  </div>
+
+                  <div className="flex-1 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-lg font-bold text-slate-800">{app.patientName}</h3>
+                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wide border ${
+                        app.status === 'Completed' ? 'bg-purple-50 text-purple-700 border-purple-200' :
+                        app.status === 'Cancelled' ? 'bg-red-50 text-red-700 border-red-200' :
+                        app.status === 'Rescheduled' ? 'bg-orange-50 text-orange-700 border-orange-200' :
+                        'bg-green-50 text-green-700 border-green-200'
+                      }`}>
+                        {app.status || 'Confirmed'}
+                      </span>
+                    </div>
+                    <div className="text-sm text-slate-500 flex items-center gap-4">
+                      <span className="flex items-center gap-1"><Mail size={12}/> {app.email || 'No email provided'}</span>
+                      <span className="flex items-center gap-1 font-mono text-xs bg-slate-100 px-1.5 rounded text-slate-400">ID: {app.id}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap justify-end">
+                    {app.status !== 'Cancelled' && app.status !== 'Completed' && (
+                      <>
+                        <button onClick={() => updateStatus(app.id, 'Completed')} className="flex items-center gap-1.5 px-3 py-2 bg-green-50 text-green-700 border border-green-200 rounded-lg text-sm font-medium hover:bg-green-100 transition"><CheckCircle size={16}/> <span className="hidden lg:inline">Complete</span></button>
+                        <button onClick={() => openRescheduleModal(app)} className="flex items-center gap-1.5 px-3 py-2 bg-white text-slate-600 border border-slate-200 rounded-lg text-sm font-medium hover:bg-slate-50 transition"><Edit3 size={16}/> <span className="hidden lg:inline">Reschedule</span></button>
+                      </>
+                    )}
+                    <button onClick={() => openNoteModal(app)} className="flex items-center gap-1.5 px-3 py-2 bg-white text-slate-600 border border-slate-200 rounded-lg text-sm font-medium hover:bg-slate-50 transition"><FileText size={16}/> <span className="hidden lg:inline">Notes</span></button>
+                    <button onClick={() => handleGenerateEmail(app)} disabled={generatingFor === app.id} className="flex items-center gap-1.5 px-3 py-2 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg text-sm font-medium hover:bg-indigo-100 transition">{generatingFor === app.id ? <Loader2 className="w-4 h-4 animate-spin"/> : <Sparkles size={16}/>}</button>
+                    {app.status !== 'Cancelled' && <button onClick={() => updateStatus(app.id, 'Cancelled')} className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition"><X size={18}/></button>}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// 4. PATIENT PORTAL (REBUILT)
+const PatientPortal = ({ onLogout, emailConfig }) => {
+  const [activeTab, setActiveTab] = useState('dashboard'); 
+  const [appointments, setAppointments] = useState([]);
+  const [showPayment, setShowPayment] = useState(false);
+  const [pendingBooking, setPendingBooking] = useState(null);
+  const [showRescheduleModal, setShowRescheduleModal] = useState(false);
+  const [rescheduleData, setRescheduleData] = useState(null);
+  
+  // Chat State
+  const [messages, setMessages] = useState([
+    { role: 'model', parts: [{ text: "Hello! I'm your medical assistant. I can help you book, reschedule, or answer health questions. How can I help today?" }] }
+  ]);
+  const [input, setInput] = useState('');
+  const [isTyping, setIsTyping] = useState(false);
+  const scrollRef = useRef(null);
+
+  useEffect(() => {
+    const loadApps = () => {
+      try { setAppointments(JSON.parse(localStorage.getItem('appointments') || '[]')); } catch (e) { setAppointments([]); }
+    };
+    loadApps();
+    window.addEventListener('storage', loadApps);
+    return () => window.removeEventListener('storage', loadApps);
+  }, []);
+
+  const sortedApps = [...appointments].sort((a, b) => new Date(a.date + 'T' + a.time) - new Date(b.date + 'T' + b.time));
+  const upcomingApps = sortedApps.filter(a => a.status !== 'Cancelled' && a.status !== 'Completed');
+  const nextApp = upcomingApps.length > 0 ? upcomingApps[0] : null;
+
+  // --- RESCHEDULE MODAL LOGIC ---
+  const openRescheduleModal = (app) => {
+    setRescheduleData({ app, newDate: app.date, newTime: app.time });
+    setShowRescheduleModal(true);
+  };
+
+  const handleRescheduleConfirm = async () => {
+    if (!rescheduleData || !rescheduleData.newDate || !rescheduleData.newTime) return;
+    
+    const updated = appointments.map(a => a.id === rescheduleData.app.id ? { 
+      ...a, 
+      date: rescheduleData.newDate, 
+      time: rescheduleData.newTime, 
+      status: 'Rescheduled' 
+    } : a);
+    
+    setAppointments(updated);
+    localStorage.setItem('appointments', JSON.stringify(updated));
+    window.dispatchEvent(new Event('storage'));
+    
+    const doc = INITIAL_DOCTORS.find(d => d.id === rescheduleData.app.doctorId);
+    await sendEmailHandler(emailConfig, rescheduleData.app.email || 'unknown', 'Appointment Rescheduled', { 
+      ...rescheduleData.app, 
+      date: rescheduleData.newDate, 
+      time: rescheduleData.newTime,
+      doctorEmail: doc?.email,
+      message: `Your appointment has been rescheduled to ${rescheduleData.newDate} at ${rescheduleData.newTime}.` 
+    });
+    
+    setShowRescheduleModal(false);
+    setRescheduleData(null);
+    alert("Appointment rescheduled successfully!");
+  };
+
+  // PAYMENT HANDLER
+  const handleConfirmBooking = async () => {
+    if (!pendingBooking) return;
+    const id = generateId();
+    const doc = INITIAL_DOCTORS.find(d => d.id === pendingBooking.doctorId);
+    const newApp = {
+      id,
+      patientName: pendingBooking.patientName,
+      email: pendingBooking.email,
+      doctorId: pendingBooking.doctorId,
+      doctorName: doc?.name || 'Unknown',
+      time: pendingBooking.time,
+      date: pendingBooking.date,
+      status: 'Confirmed',
+      paymentStatus: 'Paid',
+      fee: doc?.fee,
+      doctorEmail: doc?.email, // Added Doctor Email to Booking
+      createdAt: new Date().toISOString()
+    };
+    const updated = [...appointments, newApp];
+    setAppointments(updated);
+    localStorage.setItem('appointments', JSON.stringify(updated));
+    window.dispatchEvent(new Event('storage'));
+
+    await sendEmailHandler(emailConfig, pendingBooking.email, 'Booking Confirmed', newApp);
+    setMessages(prev => [...prev, { role: 'model', parts: [{ text: `✅ **Payment Successful!**\nBooking Confirmed.\nID: ${id}.` }], buttons: [`✨ Prepare for ${doc?.specialty} Visit`] }]);
+    setShowPayment(false);
+    setPendingBooking(null);
+  };
+
+  const handleCancelPayment = () => {
+    setShowPayment(false);
+    setPendingBooking(null);
+    setMessages(prev => [...prev, { role: 'model', parts: [{ text: "Booking cancelled. Payment was not completed." }] }]);
+  };
+
+  const handleSend = async (textOverride = null) => {
+    const textToSend = typeof textOverride === 'string' ? textOverride : input;
+    if (!textToSend.trim()) return;
+
+    if (activeTab !== 'chat') setActiveTab('chat');
+    
+    const userMsg = { role: 'user', parts: [{ text: textToSend }] };
+    setMessages(prev => [...prev, userMsg]);
+    setInput('');
+    setIsTyping(true);
+
+    try {
+      const today = new Date();
+      const future = new Date();
+      future.setDate(today.getDate() + 30);
+      
+      const activeApps = appointments.filter(a => a.status !== 'Cancelled');
+      const simplifiedApps = activeApps.map(a => ({ doctorId: a.doctorId, date: a.date, time: a.time }));
+
+      const systemPrompt = `
+        You are "MediBot", a helpful patient assistant.
+        TODAY: ${today.toISOString().split('T')[0]}
+        BOOKING WINDOW: You can book appointments up to 30 days in advance (until ${future.toISOString().split('T')[0]}).
+        
+        DATABASE:
+        Doctors: ${JSON.stringify(INITIAL_DOCTORS)}
+        Bookings: ${JSON.stringify(simplifiedApps)}
+        
+        TOOLS (Output JSON ONLY, escape newlines in text):
+        - {"action": "offer_dates", "dates": ["YYYY-MM-DD"], "text": "..."}
+        - {"action": "offer_slots", "slots": ["09:00"], "text": "..."}
+        - {"action": "book", "doctorId": 1, "time": "09:00", "patientName": "Name", "email": "email", "date": "YYYY-MM-DD"}
+        - {"action": "generate_checklist", "specialty": "Cardiology"}
+        - {"action": "reschedule", "bookingId": "123", "newTime": "..."}
+        - {"action": "cancel", "bookingId": "123"}
+
+        Refuse to double book. Ask for email if missing.
+      `;
+
+      const history = messages.concat(userMsg); 
+      const responseText = await callGeminiChat(history, systemPrompt);
+      
+      // Sanitize Response (Remove markdown, escape internal newlines)
+      let cleanText = responseText.replace(/```json/g, '').replace(/```/g, '').trim();
+      const firstBrace = cleanText.indexOf('{');
+      const lastBrace = cleanText.lastIndexOf('}');
+      let jsonFound = false;
+
+      if (firstBrace !== -1 && lastBrace !== -1) {
+        let potentialJson = cleanText.substring(firstBrace, lastBrace + 1);
+        
+        // HOTFIX: Manually escape newlines inside string values to prevent parse errors
+        potentialJson = potentialJson.replace(/\n/g, "\\n");
+
+        try {
+          const command = JSON.parse(potentialJson);
+          jsonFound = true;
+          
+          if (command.action === 'offer_dates') {
+            setMessages(prev => [...prev, { role: 'model', parts: [{ text: command.text }], buttons: command.dates }]);
+          } 
+          else if (command.action === 'offer_slots') {
+            setMessages(prev => [...prev, { role: 'model', parts: [{ text: command.text }], buttons: command.slots }]);
+          }
+          else if (command.action === 'generate_checklist') {
+            const checklistPrompt = `Generate a pre-visit checklist for ${command.specialty}. Bullet points.`;
+            const checklist = await callGeminiChat([{ role: 'user', parts: [{ text: checklistPrompt }] }], "Medical Assistant");
+            setMessages(prev => [...prev, { role: 'model', parts: [{ text: `📋 **Checklist for ${command.specialty}**:\n${checklist}` }] }]);
+          }
+          else if (command.action === 'book') {
+            // INTERCEPT BOOKING FOR PAYMENT
+            setPendingBooking(command);
+            setShowPayment(true);
+            setMessages(prev => [...prev, { role: 'model', parts: [{ text: "Redirecting to secure payment gateway..." }] }]);
+          }
+          else if (command.action === 'cancel') {
+             const app = appointments.find(a => a.id === command.bookingId);
+             if (app) {
+               const updated = appointments.map(a => a.id === command.bookingId ? {...a, status: 'Cancelled'} : a);
+               setAppointments(updated);
+               localStorage.setItem('appointments', JSON.stringify(updated));
+               window.dispatchEvent(new Event('storage'));
+               const doc = INITIAL_DOCTORS.find(d => d.id === app.doctorId);
+               await sendEmailHandler(emailConfig, app.email || 'unknown', 'Cancellation Confirmed', { 
+                 ...app, 
+                 doctorEmail: doc?.email,
+                 message: 'Cancelled via Chat.' 
+               });
+               setMessages(prev => [...prev, { role: 'model', parts: [{ text: `✅ Appointment ${command.bookingId} cancelled.` }] }]);
+             } else {
+               setMessages(prev => [...prev, { role: 'model', parts: [{ text: `❌ ID ${command.bookingId} not found.` }] }]);
+             }
+          }
+          else if (command.action === 'reschedule') {
+             const app = appointments.find(a => a.id === command.bookingId);
+             if (app) {
+                const updated = appointments.map(a => a.id === command.bookingId ? {...a, time: command.newTime, date: command.newDate || app.date, status: 'Rescheduled'} : a);
+                setAppointments(updated);
+                localStorage.setItem('appointments', JSON.stringify(updated));
+                window.dispatchEvent(new Event('storage'));
+                setMessages(prev => [...prev, { role: 'model', parts: [{ text: `✅ Appointment ${command.bookingId} moved to ${command.newTime}.` }] }]);
+             }
+          }
+
+        } catch (e) { console.error("JSON Error", e); }
+      }
+
+      if (!jsonFound) setMessages(prev => [...prev, { role: 'model', parts: [{ text: cleanText }] }]);
+
+    } catch (e) { setMessages(prev => [...prev, { role: 'model', parts: [{ text: "Connection error." }] }]); } 
+    finally { setIsTyping(false); }
+  };
+
+  const triggerAction = (action, data) => {
+    if (action === 'reschedule') {
+      // Direct Reschedule Logic
+      const app = appointments.find(a => a.id === data);
+      if (app) openRescheduleModal(app);
+      return;
+    }
+    
+    setActiveTab('chat');
+    if (action === 'cancel') handleSend(`Cancel appointment ID ${data}`);
+    if (action === 'book') handleSend("I want to book a new appointment");
+    if (action === 'symptom') handleSend("I have some symptoms to check");
+  };
+
+  return (
+    <div className="flex h-screen bg-slate-50 font-sans text-slate-900 overflow-hidden relative">
+      {/* PAYMENT OVERLAY */}
+      {showPayment && pendingBooking && (
+        <PaymentModal bookingData={pendingBooking} onConfirm={handleConfirmBooking} onCancel={handleCancelPayment} />
+      )}
+
+      {/* PATIENT RESCHEDULE MODAL */}
+      {showRescheduleModal && rescheduleData && (
+        <div className="absolute inset-0 bg-black/60 flex items-center justify-center z-50 p-4 animate-in fade-in duration-200 backdrop-blur-sm">
+          <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full overflow-hidden">
+            <div className="bg-blue-600 text-white p-4 flex justify-between items-center">
+              <h3 className="font-bold flex items-center gap-2"><Edit3 size={18}/> Reschedule Appointment</h3>
+              <button onClick={() => setShowRescheduleModal(false)}><X size={20}/></button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="bg-blue-50 p-3 rounded-lg border border-blue-100 text-sm text-blue-800 mb-2">
+                <span className="font-bold block mb-1">Current Booking:</span>
+                {rescheduleData.app.doctorName} <br/> 
+                {rescheduleData.app.date} at {rescheduleData.app.time}
+              </div>
+              
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 uppercase mb-1">Select New Date</label>
+                <input 
+                  type="date" 
+                  value={rescheduleData.newDate}
+                  onChange={(e) => setRescheduleData({...rescheduleData, newDate: e.target.value})}
+                  className="w-full border rounded-lg p-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none" 
+                  min={new Date().toISOString().split('T')[0]}
+                />
+              </div>
+              
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 uppercase mb-1">Select New Time</label>
+                <select 
+                  value={rescheduleData.newTime}
+                  onChange={(e) => setRescheduleData({...rescheduleData, newTime: e.target.value})}
+                  className="w-full border rounded-lg p-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                >
+                  <option value="">Select Time</option>
+                  {INITIAL_DOCTORS.find(d => d.id === rescheduleData.app.doctorId)?.slots.map(t => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+              </div>
+              
+              <button 
+                onClick={handleRescheduleConfirm}
+                className="w-full bg-blue-600 text-white py-2 rounded-lg font-medium hover:bg-blue-700 transition"
+                disabled={!rescheduleData.newDate || !rescheduleData.newTime}
+              >
+                Confirm Change
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SIDEBAR */}
+      <div className="w-20 lg:w-64 bg-white border-r border-slate-200 flex flex-col shrink-0 transition-all duration-300">
+        <div className="h-16 flex items-center justify-center lg:justify-start lg:px-6 border-b border-slate-100">
+          <div className="bg-blue-600 p-2 rounded-xl text-white"><MessageSquare size={20} fill="currentColor"/></div>
+          <span className="ml-3 font-bold text-slate-800 text-lg hidden lg:block">MediBook</span>
+        </div>
+        <nav className="p-4 space-y-2 flex-1">
+          <button onClick={() => setActiveTab('dashboard')} className={`w-full flex items-center p-3 rounded-xl transition ${activeTab === 'dashboard' ? 'bg-blue-50 text-blue-600' : 'text-slate-500 hover:bg-slate-50'}`}>
+            <LayoutDashboard size={22}/> <span className="ml-3 font-medium hidden lg:block">Dashboard</span>
+          </button>
+          <button onClick={() => setActiveTab('appointments')} className={`w-full flex items-center p-3 rounded-xl transition ${activeTab === 'appointments' ? 'bg-blue-50 text-blue-600' : 'text-slate-500 hover:bg-slate-50'}`}>
+            <Calendar size={22}/> <span className="ml-3 font-medium hidden lg:block">My Bookings</span>
+          </button>
+          <button onClick={() => setActiveTab('chat')} className={`w-full flex items-center p-3 rounded-xl transition ${activeTab === 'chat' ? 'bg-blue-50 text-blue-600' : 'text-slate-500 hover:bg-slate-50'}`}>
+            <Sparkles size={22}/> <span className="ml-3 font-medium hidden lg:block">AI Assistant</span>
+          </button>
+        </nav>
+        <div className="p-4 border-t border-slate-100">
+          <button onClick={onLogout} className="w-full flex items-center p-3 rounded-xl text-slate-400 hover:text-red-500 hover:bg-red-50 transition">
+            <LogOut size={22}/> <span className="ml-3 font-medium hidden lg:block">Sign Out</span>
+          </button>
+        </div>
+      </div>
+
+      {/* MAIN CONTENT AREA */}
+      <div className="flex-1 flex flex-col overflow-hidden relative">
+        <header className="h-16 bg-white border-b border-slate-100 flex items-center justify-between px-8 shrink-0">
+          <h2 className="text-xl font-bold text-slate-800 capitalize">{activeTab.replace('-', ' ')}</h2>
+          <div className="flex items-center gap-3">
+             <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center text-blue-600 font-bold text-sm">P</div>
+             <span className="text-sm font-medium text-slate-600 hidden sm:block">Patient Account</span>
+          </div>
+        </header>
+
+        <main className="flex-1 overflow-auto p-4 lg:p-8">
+          
+          {/* --- DASHBOARD VIEW --- */}
+          {activeTab === 'dashboard' && (
+            <div className="max-w-5xl mx-auto space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
+              
+              {/* Welcome & Next Appt */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="lg:col-span-2 bg-gradient-to-br from-blue-600 to-indigo-700 rounded-3xl p-8 text-white shadow-xl relative overflow-hidden">
+                  <div className="relative z-10">
+                    <h3 className="text-2xl font-bold mb-1">Welcome back!</h3>
+                    <p className="text-blue-100 mb-8">Manage your health journey with ease.</p>
+                    
+                    {nextApp ? (
+                      <div className="bg-white/10 backdrop-blur-md rounded-2xl p-6 border border-white/20">
+                        <p className="text-blue-100 text-xs font-bold uppercase tracking-wider mb-2">Next Appointment</p>
+                        <div className="flex items-center gap-4">
+                          <div className="bg-white text-blue-600 w-12 h-12 rounded-xl flex flex-col items-center justify-center shrink-0">
+                            <span className="text-xs font-bold uppercase">{new Date(nextApp.date).toLocaleDateString('en-US', {month:'short'})}</span>
+                            <span className="text-lg font-bold leading-none">{new Date(nextApp.date).getDate()}</span>
+                          </div>
+                          <div>
+                            <p className="text-xl font-bold">{nextApp.doctorName}</p>
+                            <p className="text-blue-100 text-sm flex items-center gap-2"><Clock size={14}/> {nextApp.time}</p>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-white/10 backdrop-blur-md rounded-2xl p-6 border border-white/20 flex items-center gap-4">
+                        <div className="bg-white/20 p-3 rounded-xl"><Calendar size={24} /></div>
+                        <div>
+                          <p className="font-bold">No upcoming visits</p>
+                          <p className="text-sm text-blue-100">You are all caught up!</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <Sparkles className="absolute top-4 right-4 text-blue-400 opacity-20 w-32 h-32" />
+                </div>
+
+                {/* Quick Actions */}
+                <div className="grid grid-cols-2 gap-4">
+                  <button onClick={() => triggerAction('book')} className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm hover:shadow-md transition flex flex-col items-center justify-center gap-3 group">
+                    <div className="bg-blue-50 text-blue-600 p-4 rounded-2xl group-hover:scale-110 transition"><Plus size={24}/></div>
+                    <span className="font-semibold text-slate-700">New Booking</span>
+                  </button>
+                  <button onClick={() => triggerAction('symptom')} className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm hover:shadow-md transition flex flex-col items-center justify-center gap-3 group">
+                    <div className="bg-purple-50 text-purple-600 p-4 rounded-2xl group-hover:scale-110 transition"><Activity size={24}/></div>
+                    <span className="font-semibold text-slate-700">Symptom Check</span>
+                  </button>
+                  <button onClick={() => setActiveTab('appointments')} className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm hover:shadow-md transition flex flex-col items-center justify-center gap-3 group">
+                    <div className="bg-orange-50 text-orange-600 p-4 rounded-2xl group-hover:scale-110 transition"><History size={24}/></div>
+                    <span className="font-semibold text-slate-700">History</span>
+                  </button>
+                  <button onClick={() => setActiveTab('chat')} className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm hover:shadow-md transition flex flex-col items-center justify-center gap-3 group">
+                    <div className="bg-teal-50 text-teal-600 p-4 rounded-2xl group-hover:scale-110 transition"><Sparkles size={24}/></div>
+                    <span className="font-semibold text-slate-700">AI Assistant</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Health Stats (Mock) */}
+              <div>
+                <h3 className="font-bold text-slate-800 text-lg mb-4">Health Snapshot</h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                   <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+                      <p className="text-xs text-slate-400 font-bold uppercase">Last Weight</p>
+                      <p className="text-2xl font-bold text-slate-800">68 kg <span className="text-xs text-green-500 font-medium ml-2">-0.5kg</span></p>
+                   </div>
+                   <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+                      <p className="text-xs text-slate-400 font-bold uppercase">Blood Pressure</p>
+                      <p className="text-2xl font-bold text-slate-800">120/80 <span className="text-xs text-slate-400 font-medium ml-2">Normal</span></p>
+                   </div>
+                   <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+                      <p className="text-xs text-slate-400 font-bold uppercase">Next Checkup</p>
+                      <p className="text-2xl font-bold text-slate-800">{nextApp ? 'In ' + Math.ceil((new Date(nextApp.date) - new Date())/(1000*60*60*24)) + ' days' : 'N/A'}</p>
+                   </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* --- APPOINTMENTS VIEW --- */}
+          {activeTab === 'appointments' && (
+            <div className="max-w-4xl mx-auto space-y-4 animate-in fade-in slide-in-from-bottom-4 duration-300">
+               {sortedApps.length === 0 ? (
+                 <div className="text-center py-20 bg-white rounded-3xl border border-slate-100">
+                   <Calendar className="w-16 h-16 text-slate-300 mx-auto mb-4"/>
+                   <h3 className="text-lg font-bold text-slate-700">No appointments yet</h3>
+                   <button onClick={() => triggerAction('book')} className="mt-4 text-blue-600 font-medium hover:underline">Book your first one</button>
+                 </div>
+               ) : (
+                 sortedApps.map(app => (
+                   <div key={app.id} className="bg-white p-6 rounded-2xl border border-slate-100 shadow-sm flex flex-col md:flex-row items-center gap-6 hover:shadow-md transition">
+                      <div className="flex flex-col items-center justify-center bg-slate-50 w-20 h-20 rounded-2xl shrink-0">
+                         <span className="text-xs font-bold text-slate-400 uppercase">{new Date(app.date).toLocaleDateString('en-US', {month:'short'})}</span>
+                         <span className="text-2xl font-bold text-slate-800">{new Date(app.date).getDate()}</span>
+                      </div>
+                      <div className="flex-1 text-center md:text-left">
+                        <h4 className="font-bold text-lg text-slate-800">{app.doctorName}</h4>
+                        <p className="text-slate-500 text-sm flex items-center justify-center md:justify-start gap-2 mt-1">
+                          <Clock size={14}/> {app.time} • ID: {app.id}
+                        </p>
+                      </div>
+                      <div className="flex flex-col gap-2 w-full md:w-auto">
+                         <div className={`px-3 py-1 rounded-full text-xs font-bold uppercase text-center ${
+                            app.status === 'Cancelled' ? 'bg-red-50 text-red-600' : 
+                            app.status === 'Completed' ? 'bg-purple-50 text-purple-600' :
+                            'bg-green-50 text-green-600'
+                         }`}>
+                           {app.status || 'Confirmed'}
+                         </div>
+                         {app.status !== 'Cancelled' && app.status !== 'Completed' && (
+                           <div className="flex gap-2">
+                             <button onClick={() => triggerAction('reschedule', app.id)} className="flex-1 px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm font-medium hover:bg-slate-50">Reschedule</button>
+                             <button onClick={() => triggerAction('cancel', app.id)} className="flex-1 px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm font-medium text-red-500 hover:bg-red-50 hover:border-red-100">Cancel</button>
+                           </div>
+                         )}
+                      </div>
+                   </div>
+                 ))
+               )}
+            </div>
+          )}
+
+          {/* --- CHAT VIEW --- */}
+          <div className={`flex flex-col h-full bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden ${activeTab === 'chat' ? 'flex' : 'hidden'}`}>
+             <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50">
+                {messages.map((msg, idx) => (
+                  <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                    <div className={`max-w-[85%] rounded-2xl p-4 shadow-sm text-sm leading-relaxed ${
+                      msg.role === 'user' ? 'bg-blue-600 text-white rounded-br-none' : 'bg-white text-slate-700 border border-slate-200 rounded-bl-none'
+                    }`}>
+                      <p className="whitespace-pre-wrap">{msg.parts[0].text}</p>
+                      {msg.buttons && (
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {msg.buttons.map((btn, i) => (
+                            <button key={i} onClick={() => { if(btn.includes('Prepare')) { const sp = btn.split('for ')[1].split(' Visit')[0]; handleSend(`Generate a pre-visit checklist for ${sp}`); } else { handleSend(btn); } }} 
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${btn.includes('Prepare') ? 'bg-teal-50 text-teal-700 border-teal-200' : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'}`}>
+                              {btn}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {isTyping && <div className="flex justify-start"><div className="bg-white p-3 rounded-2xl border border-slate-200 shadow-sm"><Loader2 className="w-4 h-4 animate-spin text-blue-500"/></div></div>}
+                <div ref={scrollRef}/>
+             </div>
+             <div className="p-4 bg-white border-t border-slate-100 flex gap-2">
+                <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && !isTyping && handleSend()} placeholder="Ask me anything..." className="flex-1 bg-slate-50 border-slate-200 border rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 outline-none transition"/>
+                <button onClick={() => handleSend()} disabled={!input.trim()} className="bg-blue-600 text-white p-3 rounded-xl hover:bg-blue-700 transition shadow-sm disabled:opacity-50"><Send size={20}/></button>
+             </div>
+          </div>
+
+        </main>
+      </div>
+    </div>
+  );
+};
+
+// 5. MAIN APP (Landing / Routing)
+const App = () => {
+  const [view, setView] = useState('LANDING'); // LANDING, PATIENT, DOCTOR
+  const [showSettings, setShowSettings] = useState(false);
+  const [emailConfig, setEmailConfig] = useState({
+    serviceId: '',
+    templateId: '',
+    publicKey: ''
+  });
+
+  useEffect(() => {
+    const script = document.createElement('script');
+    script.src = "https://cdn.jsdelivr.net/npm/@emailjs/browser@3/dist/email.min.js";
+    script.async = true;
+    document.body.appendChild(script);
+    
+    const savedConfig = localStorage.getItem('emailConfig');
+    if (savedConfig) setEmailConfig(JSON.parse(savedConfig));
+
+    return () => { document.body.removeChild(script); }
+  }, []);
+
+  const handleSaveConfig = (newConfig) => {
+    setEmailConfig(newConfig);
+    localStorage.setItem('emailConfig', JSON.stringify(newConfig));
+    setShowSettings(false);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-900">
+      {showSettings && <SettingsModal config={emailConfig} onSave={handleSaveConfig} onClose={() => setShowSettings(false)} />}
+
+      {view === 'LANDING' && (
+        <div className="min-h-screen flex flex-col bg-gradient-to-br from-slate-50 via-white to-teal-50 relative overflow-hidden">
+            {/* Decorative Background Elements */}
+            <div className="absolute top-0 left-0 w-full h-full overflow-hidden z-0 pointer-events-none">
+                <div className="absolute -top-[10%] -right-[5%] w-[500px] h-[500px] bg-teal-100/40 rounded-full blur-3xl"></div>
+                <div className="absolute top-[20%] -left-[10%] w-[400px] h-[400px] bg-blue-100/40 rounded-full blur-3xl"></div>
+            </div>
+
+            {/* Navigation / Header */}
+            <nav className="relative z-10 flex justify-between items-center px-8 py-6 max-w-7xl mx-auto w-full">
+                <div className="flex items-center gap-2.5">
+                    <div className="bg-teal-600 p-2 rounded-xl text-white shadow-lg shadow-teal-200">
+                        <MessageSquare size={24} fill="currentColor" />
+                    </div>
+                    <span className="text-2xl font-bold tracking-tight text-slate-800">MediBook<span className="text-teal-600">.ai</span></span>
+                </div>
+                <button 
+                    onClick={() => setShowSettings(true)} 
+                    className="p-2.5 text-slate-500 hover:text-teal-600 hover:bg-white rounded-xl transition-all duration-200 border border-transparent hover:border-slate-100 hover:shadow-sm"
+                    title="System Settings"
+                >
+                    <Settings size={20} />
+                </button>
+            </nav>
+
+            {/* Main Content */}
+            <main className="relative z-10 flex-1 flex flex-col items-center justify-center px-4 sm:px-6 lg:px-8 -mt-10">
+                <div className="text-center max-w-3xl mx-auto mb-12 space-y-6">
+                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white border border-teal-100 text-teal-700 text-xs font-bold tracking-wide uppercase shadow-sm mb-4">
+                        <Sparkles size={12} /> Next-Gen Healthcare Experience
+                    </div>
+                    <h1 className="text-5xl sm:text-6xl font-extrabold tracking-tight text-slate-900 leading-tight">
+                        Healthcare Scheduling <br/>
+                        <span className="text-transparent bg-clip-text bg-gradient-to-r from-teal-600 to-blue-600">Reimagined with AI</span>
+                    </h1>
+                    <p className="text-lg sm:text-xl text-slate-600 max-w-2xl mx-auto leading-relaxed">
+                        Experience seamless appointment booking, intelligent triage, and automated clinical workflows.
+                    </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full max-w-4xl px-4">
+                    {/* Patient Card */}
+                    <button 
+                        onClick={() => setView('PATIENT')}
+                        className="group relative bg-white rounded-3xl p-8 text-left border border-slate-100 shadow-xl shadow-slate-200/50 hover:shadow-2xl hover:shadow-blue-500/10 hover:border-blue-100 transition-all duration-300 transform hover:-translate-y-1 overflow-hidden"
+                    >
+                        <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity transform group-hover:scale-110 duration-500">
+                            <User size={120} />
+                        </div>
+                        <div className="relative z-10">
+                            <div className="w-14 h-14 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600 mb-6 group-hover:bg-blue-600 group-hover:text-white transition-colors duration-300">
+                                <User size={28} />
+                            </div>
+                            <h3 className="text-2xl font-bold text-slate-800 mb-2 group-hover:text-blue-700 transition-colors">Patient Portal</h3>
+                            <p className="text-slate-500 mb-6 group-hover:text-slate-600">Book appointments, check symptoms, and manage your health journey with our AI assistant.</p>
+                            <div className="flex items-center text-blue-600 font-semibold gap-2 group-hover:gap-3 transition-all">
+                                Enter Portal <ChevronRight size={18} />
+                            </div>
+                        </div>
+                    </button>
+
+                    {/* Doctor Card */}
+                    <button 
+                        onClick={() => setView('DOCTOR')}
+                        className="group relative bg-white rounded-3xl p-8 text-left border border-slate-100 shadow-xl shadow-slate-200/50 hover:shadow-2xl hover:shadow-teal-500/10 hover:border-teal-100 transition-all duration-300 transform hover:-translate-y-1 overflow-hidden"
+                    >
+                        <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity transform group-hover:scale-110 duration-500">
+                            <UserCog size={120} />
+                        </div>
+                        <div className="relative z-10">
+                            <div className="w-14 h-14 bg-teal-50 rounded-2xl flex items-center justify-center text-teal-600 mb-6 group-hover:bg-teal-600 group-hover:text-white transition-colors duration-300">
+                                <UserCog size={28} />
+                            </div>
+                            <h3 className="text-2xl font-bold text-slate-800 mb-2 group-hover:text-teal-700 transition-colors">Doctor Portal</h3>
+                            <p className="text-slate-500 mb-6 group-hover:text-slate-600">Manage schedules, view patient insights, and automate clinical documentation.</p>
+                            <div className="flex items-center text-teal-600 font-semibold gap-2 group-hover:gap-3 transition-all">
+                                Access Dashboard <ChevronRight size={18} />
+                            </div>
+                        </div>
+                    </button>
+                </div>
+
+            </main>
+        </div>
+      )}
+
+      {view === 'PATIENT' && <PatientPortal onLogout={() => setView('LANDING')} emailConfig={emailConfig} />}
+      {view === 'DOCTOR' && <DoctorPortal onLogout={() => setView('LANDING')} emailConfig={emailConfig} />}
+    </div>
+  );
+};
+
+export default App;
